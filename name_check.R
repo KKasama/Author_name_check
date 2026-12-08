@@ -5,6 +5,8 @@
 #       別人（除外）：姓が一致しない
 #       要確認    ：姓は一致するが、名または所属が一致しない・確認できない（reason列に理由）
 #       対象外    ：論文ではない種類の記録（既定は peer-review＝査読への著者回答など）
+#   補助の根拠（detail の列）：orcid_match（著者欄の ORCID）、subfield_match（分野）
+#       ORCID が本人のものと違う場合は「要確認」。分野の不一致は参考表示（要確認の理由に追記）。
 #   - 別人と判定した論文が、論文上でどの名前だったかも表示
 #   - 著者一覧が切れた論文は1件ずつ取り直して再判定
 #   - 確認済みの論文数を研究者×年で集計
@@ -28,19 +30,26 @@ OK_OPENALEX_INST <- c("I98285908")
 # 例：査読への著者回答（Publons）は論文ではないので、既定で対象外にする。
 EXCLUDE_TYPES <- c("peer-review")
 
+# 分野（subfield）の基準：「本人」と判定した論文のうち、この本数以上ある分野を、その研究者の主な分野とみなす
+SUBFIELD_MIN <- 2
+
 # ---- 名寄せの候補（プロフィールID）と、論文上の名前のパターン ----
 #   name   : 姓（英字と漢字の表記ゆれ）
 #   given  : 名（英字と漢字）
 #   initial: 名のイニシャル（"H." や "H" だけの表記を名の一致とみなす）
+#   orcids : 本人の ORCID（論文の著者欄の ORCID との照合に使う）
 researchers <- list(
   Eguchi = list(ids = c("A5073472318", "A5103169151", "A5126971294", "A5160652577",
                         "A5146829690", "A5137221540", "A5037889237"),
-                name = "Eguchi|江口", given = "Hidetoshi|英利", initial = "H"),
+                name = "Eguchi|江口", given = "Hidetoshi|英利", initial = "H",
+                orcids = c("0000-0002-2318-1129")),   # 2つ目の候補の 0000-0002-3232-6318 は同一人物か要確認
   Ikebe  = list(ids = c("A5030387640"),
-                name = "Ikebe|池邉|池邊|池辺", given = "Kazunori|一典", initial = "K"),
+                name = "Ikebe|池邉|池邊|池辺", given = "Kazunori|一典", initial = "K",
+                orcids = c("0000-0001-5696-6785")),
   Nakano = list(ids = c("A5033485690", "A5085320533", "A5131482474",
                         "A5145539073", "A5041082056"),
-                name = "Nakano|中野", given = "Takayoshi|貴由", initial = "T")
+                name = "Nakano|中野", given = "Takayoshi|貴由", initial = "T",
+                orcids = c("0000-0001-8052-1698"))
 )
 
 # ---- 判定に使う小さな関数 ----
@@ -73,13 +82,16 @@ affiliation_status <- function(a) {
 judge_work <- function(w, who, r) {
   wtype <- if (is.null(w$type)) NA_character_ else w$type
   n_au  <- length(w$authorships)   # 100以上は途中まで（切れている場合あり）
+  fld <- if (is.null(w$primary_topic$field$display_name)) NA_character_ else w$primary_topic$field$display_name
+  sub <- if (is.null(w$primary_topic$subfield$display_name)) NA_character_ else w$primary_topic$subfield$display_name
   hits <- Filter(function(a) !is.null(a$author$id) && short(a$author$id) %in% r$ids,
                  w$authorships)
   if (length(hits) == 0) {
     # 著者一覧が途中で切れていて、該当の著者が見つからない論文
     return(data.frame(researcher = who, profile_id = NA_character_, work_id = w$id,
                       year = w$publication_year, printed_name = NA_character_,
-                      affiliation = NA_character_, work_type = wtype, n_authors = n_au,
+                      affiliation = NA_character_, orcid_match = NA_character_,
+                      work_type = wtype, n_authors = n_au, field = fld, subfield = sub,
                       surname_match = NA,
                       status = "要確認", reason = "著者一覧が途中で切れている",
                       stringsAsFactors = FALSE))
@@ -87,6 +99,8 @@ judge_work <- function(w, who, r) {
   do.call(rbind, lapply(hits, function(a) {
     nm  <- if (is.null(a$raw_author_name)) NA_character_ else a$raw_author_name
     aff <- affiliation_status(a)
+    raw_orcid <- if (is.null(a$raw_orcid)) "" else short(a$raw_orcid)
+    orcid_match <- if (raw_orcid == "") "なし" else if (raw_orcid %in% r$orcids) "一致" else "不一致"
     surname <- !is.na(nm) && grepl(r$name, nm, ignore.case = TRUE)
     reasons <- character(0)
     if (!is.na(wtype) && wtype %in% EXCLUDE_TYPES) {
@@ -97,11 +111,13 @@ judge_work <- function(w, who, r) {
       if (!given_name_ok(nm, r)) reasons <- c(reasons, "名が不一致または不明")
       if (aff$status == "none")  reasons <- c(reasons, "所属情報なし")
       if (aff$status == "other") reasons <- c(reasons, "所属がROR不一致")
+      if (orcid_match == "不一致") reasons <- c(reasons, paste0("ORCIDが本人と異なる（", raw_orcid, "）"))
       status <- if (length(reasons) == 0) "本人" else "要確認"
     }
     data.frame(researcher = who, profile_id = short(a$author$id), work_id = w$id,
                year = w$publication_year, printed_name = nm, affiliation = aff$names,
-               work_type = wtype, n_authors = n_au,
+               orcid_match = orcid_match, work_type = wtype, n_authors = n_au,
+               field = fld, subfield = sub,
                surname_match = surname, status = status,
                reason = paste(reasons, collapse = "; "), stringsAsFactors = FALSE)
   }))
@@ -139,6 +155,22 @@ if (length(replacements) > 0) {
   detail <- bind_rows(detail[!(is.na(detail$profile_id) &
                                  detail$work_id %in% solved$work_id), ], solved)
 }
+
+# ---- 分野（subfield）の照合 ----
+# 「本人」の論文で SUBFIELD_MIN 本以上ある分野を、その研究者の主な分野とする
+main_fields <- detail |>
+  filter(status == "本人", !is.na(subfield)) |>
+  distinct(researcher, work_id, subfield) |>
+  count(researcher, subfield) |>
+  filter(n >= SUBFIELD_MIN) |>
+  transmute(researcher, subfield, .main = TRUE)
+detail <- detail |>
+  left_join(main_fields, by = c("researcher", "subfield")) |>
+  mutate(subfield_match = ifelse(is.na(subfield), "不明", ifelse(!is.na(.main), "一致", "不一致"))) |>
+  select(-.main)
+idx <- detail$status == "要確認" & detail$subfield_match == "不一致"
+detail$reason[idx] <- ifelse(detail$reason[idx] == "", "分野が主な分野と異なる",
+                             paste0(detail$reason[idx], "; 分野が主な分野と異なる"))
 
 # ---- プロフィールの基本情報（表示名・ORCID） ----
 all_ids <- unlist(lapply(researchers, `[[`, "ids"))

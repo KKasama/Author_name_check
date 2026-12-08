@@ -7,6 +7,8 @@
     別人（除外）：姓が一致しない
     要確認    ：姓は一致するが、名または所属が一致しない／確認できない（人の目で確認）
     対象外    ：論文ではない種類の記録（既定は peer-review＝査読への著者回答など）
+  補助の根拠（detail の列）：orcid_match（著者欄の ORCID）、subfield_match（分野）
+    ORCID が本人のものと違う場合は「要確認」。分野の不一致は参考表示（要確認の理由に追記）。
 - 著者一覧が途中で切れた論文は1件ずつ取り直して再判定
 - 論文IDで重複を除いて集計し、CSV に保存
 
@@ -38,19 +40,26 @@ OK_OPENALEX_INST = {"I98285908"}
 # 例：査読への著者回答（Publons）は論文ではないので、既定で対象外にする。
 EXCLUDE_TYPES = {"peer-review"}
 
+# 分野（subfield）の基準：「本人」と判定した論文のうち、この本数以上ある分野を、その研究者の主な分野とみなす
+SUBFIELD_MIN = 2
+
 # 名寄せの候補（プロフィールID）と、論文上の名前のパターン
 #   name   : 姓（英字と漢字の表記ゆれ）
 #   given  : 名（英字と漢字）
 #   initial: 名のイニシャル（"H." や "H" だけの表記を名の一致とみなす）
+#   orcids : 本人の ORCID（論文の著者欄の ORCID との照合に使う）
 RESEARCHERS = {
     "Eguchi": {"ids": ["A5073472318", "A5103169151", "A5126971294", "A5160652577",
                        "A5146829690", "A5137221540", "A5037889237"],
-               "name": r"Eguchi|江口", "given": r"Hidetoshi|英利", "initial": "H"},
+               "name": r"Eguchi|江口", "given": r"Hidetoshi|英利", "initial": "H",
+               "orcids": {"0000-0002-2318-1129"}},   # 2つ目の候補の 0000-0002-3232-6318 は同一人物か要確認
     "Ikebe":  {"ids": ["A5030387640"],
-               "name": r"Ikebe|池邉|池邊|池辺", "given": r"Kazunori|一典", "initial": "K"},
+               "name": r"Ikebe|池邉|池邊|池辺", "given": r"Kazunori|一典", "initial": "K",
+               "orcids": {"0000-0001-5696-6785"}},
     "Nakano": {"ids": ["A5033485690", "A5085320533", "A5131482474",
                        "A5145539073", "A5041082056"],
-               "name": r"Nakano|中野", "given": r"Takayoshi|貴由", "initial": "T"},
+               "name": r"Nakano|中野", "given": r"Takayoshi|貴由", "initial": "T",
+               "orcids": {"0000-0001-8052-1698"}},
 }
 
 
@@ -71,7 +80,7 @@ def fetch_works(ids):
     params = {"filter": f"author.id:{'|'.join(ids)},"
                         f"from_publication_date:{FROM},to_publication_date:{TO}",
               "per_page": 200, "cursor": "*",
-              "select": "id,publication_year,type,authorships"}
+              "select": "id,publication_year,type,primary_topic,authorships"}
     works = []
     while True:
         data = get(f"{API}/works", params)
@@ -113,7 +122,10 @@ def judge(work, r):
     """1本の論文について、候補プロフィールに紐付いた著者の判定行を返す"""
     authorships = work.get("authorships", [])
     wtype = work.get("type")
-    info = {"work_type": wtype, "n_authors": len(authorships)}  # 100以上は途中まで（切れている場合あり）
+    topic = work.get("primary_topic") or {}
+    info = {"work_type": wtype, "n_authors": len(authorships),  # 100以上は途中まで（切れている場合あり）
+            "field": (topic.get("field") or {}).get("display_name"),
+            "subfield": (topic.get("subfield") or {}).get("display_name")}
     hits = [a for a in authorships
             if short((a.get("author") or {}).get("id")) in r["ids"]]
     if not hits:
@@ -124,8 +136,11 @@ def judge(work, r):
     for a in hits:
         nm = a.get("raw_author_name")
         aff, aff_names = affiliation_status(a)
+        raw_orcid = short(a.get("raw_orcid"))
+        orcid_match = ("なし" if not raw_orcid
+                       else "一致" if raw_orcid in r["orcids"] else "不一致")
         row = {"profile_id": short(a["author"]["id"]), "printed_name": nm,
-               "affiliation": aff_names, **info}
+               "affiliation": aff_names, "orcid_match": orcid_match, **info}
         if wtype in EXCLUDE_TYPES:
             row.update(surname_match=bool(nm and re.search(r["name"], nm, re.IGNORECASE)),
                        status="対象外", reason=f"論文以外の種類（{wtype}）")
@@ -140,6 +155,8 @@ def judge(work, r):
                 reasons.append("所属情報なし")
             elif aff == "other":
                 reasons.append("所属がROR不一致")
+            if orcid_match == "不一致":
+                reasons.append(f"ORCIDが本人と異なる（{raw_orcid}）")
             row.update(surname_match=True,
                        status="本人" if not reasons else "要確認",
                        reason="; ".join(reasons))
@@ -165,6 +182,22 @@ def main():
                 rows.append({"researcher": who, "work_id": w["id"],
                              "year": w["publication_year"], **x})
     detail = pd.DataFrame(rows)
+
+    # 分野（subfield）の照合：「本人」の論文で SUBFIELD_MIN 本以上ある分野を、その研究者の主な分野とする
+    cnt = (detail[detail["status"] == "本人"].dropna(subset=["subfield"])
+           .groupby(["researcher", "subfield"])["work_id"].nunique())
+    main_fields = {who: set(c[c >= SUBFIELD_MIN].index.get_level_values("subfield"))
+                   for who, c in cnt.groupby(level="researcher")}
+
+    def subfield_match(row):
+        if not isinstance(row["subfield"], str):
+            return "不明"
+        return "一致" if row["subfield"] in main_fields.get(row["researcher"], set()) else "不一致"
+
+    detail["subfield_match"] = detail.apply(subfield_match, axis=1)
+    mask = (detail["status"] == "要確認") & (detail["subfield_match"] == "不一致")
+    detail.loc[mask, "reason"] = (detail.loc[mask, "reason"].fillna("")
+                                  .map(lambda x: x + "; " if x else "") + "分野が主な分野と異なる")
 
     # プロフィールの表示名・ORCID
     all_ids = [i for r in RESEARCHERS.values() for i in r["ids"]]
