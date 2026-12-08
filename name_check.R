@@ -184,6 +184,14 @@ work_status <- detail |>
   arrange(.rank) |>
   distinct(researcher, work_id, .keep_all = TRUE)
 
+# 「本人」の論文のサブフィールド上位3（本数つき）を文字列にする
+top_subfields <- function(subfield, work_id, status) {
+  ok <- status == "本人" & !is.na(subfield)
+  tb <- sort(table(subfield[ok & !duplicated(work_id)]), decreasing = TRUE)
+  tb <- head(tb, 3)
+  paste0(names(tb), "(", as.integer(tb), ")", collapse = "; ")
+}
+
 # ---- 表1：プロフィールごとの名寄せ結果 ----
 profile_summary <- detail |>
   filter(!is.na(profile_id)) |>
@@ -192,12 +200,15 @@ profile_summary <- detail |>
             本人 = n_distinct(work_id[status == "本人"]),
             要確認 = n_distinct(work_id[status == "要確認"]),
             別人除外 = n_distinct(work_id[status == "別人（除外）"]),
+            対象外 = n_distinct(work_id[status == "対象外"]),
             除外した論文上の名前 = paste(head(names(sort(table(printed_name[status == "別人（除外）"]),
                                                     decreasing = TRUE)), 5), collapse = "; "),
+            `主なサブフィールド（上位3）` = top_subfields(subfield, work_id, status),
             .groups = "drop") |>
   left_join(meta, by = "profile_id") |>
   select(researcher, profile_id, display_name, orcid, 全期間の論文数 = works_count,
-         期間内の論文, 本人, 要確認, 別人除外, 除外した論文上の名前)
+         期間内の論文, 本人, 要確認, 別人除外, 対象外, 除外した論文上の名前,
+         `主なサブフィールド（上位3）`)
 
 # ---- 表2：研究者ごとのまとめ（論文ごとの最終判定。3つの合計が取得した論文数になる） ----
 researcher_summary <- work_status |>
@@ -206,6 +217,8 @@ researcher_summary <- work_status |>
             要確認 = sum(status == "要確認"),
             別人として除外 = sum(status == "別人（除外）"),
             `論文以外（対象外）` = sum(status == "対象外"),
+            `分野が主な分野と異なる（本人）` = sum(status == "本人" & subfield_match == "不一致"),
+            `分野が主な分野と異なる（要確認）` = sum(status == "要確認" & subfield_match == "不一致"),
             .groups = "drop") |>
   left_join(
     detail |>
@@ -215,13 +228,25 @@ researcher_summary <- work_status |>
                 .groups = "drop"),
     by = "researcher") |>
   select(researcher, 候補プロフィール数, 確認済みの論文, 要確認, 別人として除外,
-         `論文以外（対象外）`, `参考：姓一致のみ（従来基準）`)
+         `論文以外（対象外）`, `分野が主な分野と異なる（本人）`,
+         `分野が主な分野と異なる（要確認）`, `参考：姓一致のみ（従来基準）`)
 
 # ---- 表3：確認済み論文数の推移（研究者×年） ----
 by_year <- work_status |>
   filter(status == "本人") |>
   count(researcher, year) |>
   tidyr::pivot_wider(names_from = year, values_from = n, values_fill = 0)
+
+# ---- 表4：研究者ごとの主な分野（「本人」の論文のサブフィールド別の本数、上位10） ----
+subfield_table <- work_status |>
+  filter(status == "本人", !is.na(subfield)) |>
+  count(researcher, field, subfield, name = "本数") |>
+  group_by(researcher) |>
+  mutate(`割合(%)` = round(本数 / sum(本数) * 100, 1),
+         主な分野 = ifelse(本数 >= SUBFIELD_MIN, "○", "")) |>
+  arrange(researcher, desc(本数)) |>
+  slice_head(n = 10) |>
+  ungroup()
 
 # ---- 表示 ----
 cat("\n===== 表1：プロフィールごとの名寄せ結果（", FROM, "〜", TO, "）=====\n")
@@ -230,10 +255,13 @@ cat("\n===== 表2：研究者ごとのまとめ =====\n")
 print(as_tibble(researcher_summary), n = Inf, width = Inf)
 cat("\n===== 表3：確認済み論文数の推移 =====\n")
 print(as_tibble(by_year), n = Inf, width = Inf)
+cat("\n===== 表4：研究者ごとの主な分野（上位10） =====\n")
+print(as_tibble(subfield_table), n = Inf, width = Inf)
 
 # ---- 保存（Excel で開ける形式） ----
 write.csv(profile_summary,    file.path(OUT, "name_check_profiles.csv"),   row.names = FALSE, fileEncoding = "UTF-8")
 write.csv(researcher_summary, file.path(OUT, "name_check_summary.csv"),    row.names = FALSE, fileEncoding = "UTF-8")
 write.csv(by_year,            file.path(OUT, "name_check_by_year.csv"),    row.names = FALSE, fileEncoding = "UTF-8")
 write.csv(detail,             file.path(OUT, "name_check_detail.csv"),     row.names = FALSE, fileEncoding = "UTF-8")
+write.csv(subfield_table,     file.path(OUT, "name_check_subfields.csv"),  row.names = FALSE, fileEncoding = "UTF-8")
 cat("\n結果を保存しました:", OUT, "\n")

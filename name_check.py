@@ -222,8 +222,11 @@ def main():
         t1.append({"researcher": who, "profile_id": pid,
                    "期間内の論文": g["work_id"].nunique(),
                    "本人": uniq(g, "本人"), "要確認": uniq(g, "要確認"),
-                   "別人除外": uniq(g, "別人（除外）"),
-                   "除外した論文上の名前": "; ".join(ex.index)})
+                   "別人除外": uniq(g, "別人（除外）"), "対象外": uniq(g, "対象外"),
+                   "除外した論文上の名前": "; ".join(ex.index),
+                   "主なサブフィールド（上位3）": "; ".join(
+                       f"{k}({v})" for k, v in g.loc[g["status"] == "本人"]
+                       .drop_duplicates("work_id")["subfield"].value_counts().head(3).items())})
     t1 = pd.DataFrame(t1).merge(meta, on="profile_id", how="left")
 
     # 表2：研究者ごと（論文ごとの最終判定で数えるので、3つの合計が取得した論文数になる）
@@ -234,6 +237,8 @@ def main():
         "要確認": int((g["status"] == "要確認").sum()),
         "別人として除外": int((g["status"] == "別人（除外）").sum()),
         "論文以外（対象外）": int((g["status"] == "対象外").sum()),
+        "分野が主な分野と異なる（本人）": int(((g["status"] == "本人") & (g["subfield_match"] == "不一致")).sum()),
+        "分野が主な分野と異なる（要確認）": int(((g["status"] == "要確認") & (g["subfield_match"] == "不一致")).sum()),
         "参考：姓一致のみ（従来基準）": detail.loc[(detail["researcher"] == who) &
                                          (detail["surname_match"] == True), "work_id"].nunique()}
         for who, g in work_status.groupby("researcher")])
@@ -243,13 +248,23 @@ def main():
           .pivot_table(index="researcher", columns="year", values="work_id",
                        aggfunc="count", fill_value=0))
 
+    # 表4：研究者ごとの主な分野（「本人」の論文のサブフィールド別の本数）
+    ok = work_status[(work_status["status"] == "本人")].dropna(subset=["subfield"])
+    t4 = (ok.groupby(["researcher", "field", "subfield"]).size().rename("本数").reset_index()
+          .sort_values(["researcher", "本数"], ascending=[True, False]))
+    t4["割合(%)"] = (t4["本数"] / t4.groupby("researcher")["本数"].transform("sum") * 100).round(1)
+    t4["主な分野"] = t4["本数"].map(lambda n: "○" if n >= SUBFIELD_MIN else "")
+    t4 = t4.groupby("researcher").head(10)
+
     pd.set_option("display.width", 200, "display.max_columns", None)
     print("\n===== 表1：プロフィールごとの名寄せ結果 =====\n", t1.to_string(index=False))
     print("\n===== 表2：研究者ごとのまとめ =====\n", t2.to_string(index=False))
     print("\n===== 表3：確認済み論文数の推移 =====\n", t3.to_string())
+    print("\n===== 表4：研究者ごとの主な分野（上位10） =====\n", t4.to_string(index=False))
 
     for name, df, idx in [("name_check_profiles.csv", t1, False), ("name_check_summary.csv", t2, False),
-                          ("name_check_by_year.csv", t3, True), ("name_check_detail.csv", detail, False)]:
+                          ("name_check_by_year.csv", t3, True), ("name_check_detail.csv", detail, False),
+                          ("name_check_subfields.csv", t4, False)]:
         df.to_csv(os.path.join(OUT, name), index=idx, encoding="utf-8-sig")
     print("\n結果を保存しました:", OUT)
 
