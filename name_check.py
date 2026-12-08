@@ -1,8 +1,11 @@
 """
 研究者の名寄せ結果を確認するスクリプト（OpenAlex × Python）— name_check.R の Python 版
 
-- 候補プロフィールから期間内の論文を取得し、論文に印刷された著者名（raw_author_name）で
-  「本人」「別人（除外）」「要確認」を判定
+- 候補プロフィールから期間内の論文を取得し、論文に印刷された著者名（raw_author_name）と
+  所属機関（ROR）で「本人」「別人（除外）」「要確認」を判定
+    本人      ：姓と名が一致 かつ 所属が大阪大学（ROR一致）
+    別人（除外）：姓が一致しない
+    要確認    ：姓は一致するが、名または所属が一致しない／確認できない（人の目で確認）
 - 著者一覧が途中で切れた論文は1件ずつ取り直して再判定
 - 論文IDで重複を除いて集計し、CSV に保存
 
@@ -25,16 +28,24 @@ OUT = "output"  # 例: "/Volumes/HDD2/openalex_analysis"
 API = "https://api.openalex.org"
 API_KEY = os.environ.get("OPENALEX_API_KEY", "")
 
+# 所属の判定に使う ROR（大阪大学：ror.org/035t8zc32、OpenAlex ID I98285908）。
+# 機関の系列（lineage）に大阪大学が入っていれば、附属病院・研究所などの下位組織も一致とみなす。
+OK_ROR = {"035t8zc32"}
+OK_OPENALEX_INST = {"I98285908"}
+
 # 名寄せの候補（プロフィールID）と、論文上の名前のパターン
+#   name   : 姓（英字と漢字の表記ゆれ）
+#   given  : 名（英字と漢字）
+#   initial: 名のイニシャル（"H." や "H" だけの表記を名の一致とみなす）
 RESEARCHERS = {
     "Eguchi": {"ids": ["A5073472318", "A5103169151", "A5126971294", "A5160652577",
                        "A5146829690", "A5137221540", "A5037889237"],
-               "name": r"Eguchi|江口"},
+               "name": r"Eguchi|江口", "given": r"Hidetoshi|英利", "initial": "H"},
     "Ikebe":  {"ids": ["A5030387640"],
-               "name": r"Ikebe|池邉|池邊|池辺"},
+               "name": r"Ikebe|池邉|池邊|池辺", "given": r"Kazunori|一典", "initial": "K"},
     "Nakano": {"ids": ["A5033485690", "A5085320533", "A5131482474",
                        "A5145539073", "A5041082056"],
-               "name": r"Nakano|中野"},
+               "name": r"Nakano|中野", "given": r"Takayoshi|貴由", "initial": "T"},
 }
 
 
@@ -70,19 +81,58 @@ def short(x):
     return (x or "").rsplit("/", 1)[-1]
 
 
-def judge(work, ids, pattern):
+def given_name_ok(printed, r):
+    """姓を取り除いた残りに、名（またはそのイニシャル）が含まれるか"""
+    rest = re.sub(r["name"], " ", printed, flags=re.IGNORECASE)
+    if re.search(r["given"], rest, re.IGNORECASE):
+        return True
+    tokens = [t for t in re.split(r"[^A-Za-z]+", rest) if t]
+    return r["initial"].lower() in [t.lower() for t in tokens if len(t) == 1]
+
+
+def affiliation_status(authorship):
+    """所属の判定：('ok' | 'other' | 'none', 論文上の所属機関名)"""
+    insts = authorship.get("institutions") or []
+    names = "; ".join(i.get("display_name") or "" for i in insts)
+    if not insts:
+        return "none", names
+    for i in insts:
+        if short(i.get("ror")) in OK_ROR:
+            return "ok", names
+        if any(short(x) in OK_OPENALEX_INST for x in (i.get("lineage") or []) + [i.get("id")]):
+            return "ok", names
+    return "other", names
+
+
+def judge(work, r):
     """1本の論文について、候補プロフィールに紐付いた著者の判定行を返す"""
     hits = [a for a in work.get("authorships", [])
-            if short((a.get("author") or {}).get("id")) in ids]
+            if short((a.get("author") or {}).get("id")) in r["ids"]]
     if not hits:
-        return [{"profile_id": None, "printed_name": None,
-                 "status": "要確認（著者一覧が途中で切れている）"}]
+        return [{"profile_id": None, "printed_name": None, "affiliation": None,
+                 "surname_match": None, "status": "要確認",
+                 "reason": "著者一覧が途中で切れている"}]
     rows = []
     for a in hits:
         nm = a.get("raw_author_name")
-        ok = bool(nm) and re.search(pattern, nm, re.IGNORECASE)
-        rows.append({"profile_id": short(a["author"]["id"]), "printed_name": nm,
-                     "status": "本人" if ok else "別人（除外）"})
+        aff, aff_names = affiliation_status(a)
+        row = {"profile_id": short(a["author"]["id"]), "printed_name": nm,
+               "affiliation": aff_names}
+        if not nm or not re.search(r["name"], nm, re.IGNORECASE):
+            row.update(surname_match=False, status="別人（除外）", reason="姓が不一致")
+        else:
+            given = given_name_ok(nm, r)
+            reasons = []
+            if not given:
+                reasons.append("名が不一致または不明")
+            if aff == "none":
+                reasons.append("所属情報なし")
+            elif aff == "other":
+                reasons.append("所属がROR不一致")
+            row.update(surname_match=True,
+                       status="本人" if not reasons else "要確認",
+                       reason="; ".join(reasons))
+        rows.append(row)
     return rows
 
 
@@ -95,11 +145,11 @@ def main():
     for who, r in RESEARCHERS.items():
         print("取得中:", who)
         for w in fetch_works(r["ids"]):
-            res = judge(w, r["ids"], r["name"])
-            if res[0]["status"].startswith("要確認"):
+            res = judge(w, r)
+            if res[0]["profile_id"] is None:
                 # 1件ずつ取り直すと著者一覧が最後まで返る
                 full = get(f"{API}/works/{short(w['id'])}")
-                res = judge(full, r["ids"], r["name"])
+                res = judge(full, r)
             for x in res:
                 rows.append({"researcher": who, "work_id": w["id"],
                              "year": w["publication_year"], **x})
@@ -116,26 +166,35 @@ def main():
     def uniq(df, status):
         return df.loc[df["status"] == status, "work_id"].nunique()
 
+    # 論文ごとの最終判定（本人 ＞ 要確認 ＞ 別人）。同じ論文が複数プロフィールに出ても1本として数える
+    rank = {"本人": 0, "要確認": 1, "別人（除外）": 2}
+    work_status = (detail.assign(_r=detail["status"].map(rank))
+                   .sort_values("_r").drop_duplicates(["researcher", "work_id"]))
+
     # 表1：プロフィールごと
     t1 = []
     for (who, pid), g in detail.dropna(subset=["profile_id"]).groupby(["researcher", "profile_id"]):
         ex = g.loc[g["status"] == "別人（除外）", "printed_name"].value_counts().head(5)
         t1.append({"researcher": who, "profile_id": pid,
                    "期間内の論文": g["work_id"].nunique(),
-                   "本人": uniq(g, "本人"), "別人除外": uniq(g, "別人（除外）"),
+                   "本人": uniq(g, "本人"), "要確認": uniq(g, "要確認"),
+                   "別人除外": uniq(g, "別人（除外）"),
                    "除外した論文上の名前": "; ".join(ex.index)})
     t1 = pd.DataFrame(t1).merge(meta, on="profile_id", how="left")
 
-    # 表2：研究者ごと
-    t2 = pd.DataFrame([{"researcher": who,
-                        "候補プロフィール数": g["profile_id"].nunique(),
-                        "確認済みの論文": uniq(g, "本人"),
-                        "別人として除外": uniq(g, "別人（除外）"),
-                        "要確認": g.loc[g["status"].str.startswith("要確認"), "work_id"].nunique()}
-                       for who, g in detail.groupby("researcher")])
+    # 表2：研究者ごと（論文ごとの最終判定で数えるので、3つの合計が取得した論文数になる）
+    t2 = pd.DataFrame([{
+        "researcher": who,
+        "候補プロフィール数": detail.loc[detail["researcher"] == who, "profile_id"].nunique(),
+        "確認済みの論文": int((g["status"] == "本人").sum()),
+        "要確認": int((g["status"] == "要確認").sum()),
+        "別人として除外": int((g["status"] == "別人（除外）").sum()),
+        "参考：姓一致のみ（従来基準）": detail.loc[(detail["researcher"] == who) &
+                                         (detail["surname_match"] == True), "work_id"].nunique()}
+        for who, g in work_status.groupby("researcher")])
 
     # 表3：確認済み論文数の推移
-    t3 = (detail[detail["status"] == "本人"].drop_duplicates(["researcher", "work_id"])
+    t3 = (work_status[work_status["status"] == "本人"]
           .pivot_table(index="researcher", columns="year", values="work_id",
                        aggfunc="count", fill_value=0))
 
