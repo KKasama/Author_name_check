@@ -6,6 +6,7 @@
     本人      ：姓と名が一致 かつ 所属が大阪大学（ROR一致）
     別人（除外）：姓が一致しない
     要確認    ：姓は一致するが、名または所属が一致しない／確認できない（人の目で確認）
+    対象外    ：論文ではない種類の記録（既定は peer-review＝査読への著者回答など）
 - 著者一覧が途中で切れた論文は1件ずつ取り直して再判定
 - 論文IDで重複を除いて集計し、CSV に保存
 
@@ -32,6 +33,10 @@ API_KEY = os.environ.get("OPENALEX_API_KEY", "")
 # 機関の系列（lineage）に大阪大学が入っていれば、附属病院・研究所などの下位組織も一致とみなす。
 OK_ROR = {"035t8zc32"}
 OK_OPENALEX_INST = {"I98285908"}
+
+# 集計の対象外にする論文の種類（OpenAlex の type）。空にすると全種類を集計する。
+# 例：査読への著者回答（Publons）は論文ではないので、既定で対象外にする。
+EXCLUDE_TYPES = {"peer-review"}
 
 # 名寄せの候補（プロフィールID）と、論文上の名前のパターン
 #   name   : 姓（英字と漢字の表記ゆれ）
@@ -66,7 +71,7 @@ def fetch_works(ids):
     params = {"filter": f"author.id:{'|'.join(ids)},"
                         f"from_publication_date:{FROM},to_publication_date:{TO}",
               "per_page": 200, "cursor": "*",
-              "select": "id,publication_year,authorships"}
+              "select": "id,publication_year,type,authorships"}
     works = []
     while True:
         data = get(f"{API}/works", params)
@@ -106,19 +111,25 @@ def affiliation_status(authorship):
 
 def judge(work, r):
     """1本の論文について、候補プロフィールに紐付いた著者の判定行を返す"""
-    hits = [a for a in work.get("authorships", [])
+    authorships = work.get("authorships", [])
+    wtype = work.get("type")
+    info = {"work_type": wtype, "n_authors": len(authorships)}  # 100以上は途中まで（切れている場合あり）
+    hits = [a for a in authorships
             if short((a.get("author") or {}).get("id")) in r["ids"]]
     if not hits:
         return [{"profile_id": None, "printed_name": None, "affiliation": None,
                  "surname_match": None, "status": "要確認",
-                 "reason": "著者一覧が途中で切れている"}]
+                 "reason": "著者一覧が途中で切れている", **info}]
     rows = []
     for a in hits:
         nm = a.get("raw_author_name")
         aff, aff_names = affiliation_status(a)
         row = {"profile_id": short(a["author"]["id"]), "printed_name": nm,
-               "affiliation": aff_names}
-        if not nm or not re.search(r["name"], nm, re.IGNORECASE):
+               "affiliation": aff_names, **info}
+        if wtype in EXCLUDE_TYPES:
+            row.update(surname_match=bool(nm and re.search(r["name"], nm, re.IGNORECASE)),
+                       status="対象外", reason=f"論文以外の種類（{wtype}）")
+        elif not nm or not re.search(r["name"], nm, re.IGNORECASE):
             row.update(surname_match=False, status="別人（除外）", reason="姓が不一致")
         else:
             given = given_name_ok(nm, r)
@@ -167,7 +178,7 @@ def main():
         return df.loc[df["status"] == status, "work_id"].nunique()
 
     # 論文ごとの最終判定（本人 ＞ 要確認 ＞ 別人）。同じ論文が複数プロフィールに出ても1本として数える
-    rank = {"本人": 0, "要確認": 1, "別人（除外）": 2}
+    rank = {"本人": 0, "要確認": 1, "別人（除外）": 2, "対象外": 3}
     work_status = (detail.assign(_r=detail["status"].map(rank))
                    .sort_values("_r").drop_duplicates(["researcher", "work_id"]))
 
@@ -189,6 +200,7 @@ def main():
         "確認済みの論文": int((g["status"] == "本人").sum()),
         "要確認": int((g["status"] == "要確認").sum()),
         "別人として除外": int((g["status"] == "別人（除外）").sum()),
+        "論文以外（対象外）": int((g["status"] == "対象外").sum()),
         "参考：姓一致のみ（従来基準）": detail.loc[(detail["researcher"] == who) &
                                          (detail["surname_match"] == True), "work_id"].nunique()}
         for who, g in work_status.groupby("researcher")])

@@ -4,6 +4,7 @@
 #       本人      ：姓と名が一致 かつ 所属が大阪大学（ROR 035t8zc32、系列を含む）
 #       別人（除外）：姓が一致しない
 #       要確認    ：姓は一致するが、名または所属が一致しない・確認できない（reason列に理由）
+#       対象外    ：論文ではない種類の記録（既定は peer-review＝査読への著者回答など）
 #   - 別人と判定した論文が、論文上でどの名前だったかも表示
 #   - 著者一覧が切れた論文は1件ずつ取り直して再判定
 #   - 確認済みの論文数を研究者×年で集計
@@ -22,6 +23,10 @@ dir.create(OUT, showWarnings = FALSE, recursive = TRUE)
 # 機関の系列（lineage）に大阪大学が入っていれば、附属病院・研究所などの下位組織も一致とみなす。
 OK_ROR           <- c("035t8zc32")
 OK_OPENALEX_INST <- c("I98285908")
+
+# 集計の対象外にする論文の種類（OpenAlex の type）。character(0) にすると全種類を集計する。
+# 例：査読への著者回答（Publons）は論文ではないので、既定で対象外にする。
+EXCLUDE_TYPES <- c("peer-review")
 
 # ---- 名寄せの候補（プロフィールID）と、論文上の名前のパターン ----
 #   name   : 姓（英字と漢字の表記ゆれ）
@@ -66,13 +71,16 @@ affiliation_status <- function(a) {
 
 # 1本の論文について、候補プロフィールに紐付いた著者の判定行を返す
 judge_work <- function(w, who, r) {
+  wtype <- if (is.null(w$type)) NA_character_ else w$type
+  n_au  <- length(w$authorships)   # 100以上は途中まで（切れている場合あり）
   hits <- Filter(function(a) !is.null(a$author$id) && short(a$author$id) %in% r$ids,
                  w$authorships)
   if (length(hits) == 0) {
     # 著者一覧が途中で切れていて、該当の著者が見つからない論文
     return(data.frame(researcher = who, profile_id = NA_character_, work_id = w$id,
                       year = w$publication_year, printed_name = NA_character_,
-                      affiliation = NA_character_, surname_match = NA,
+                      affiliation = NA_character_, work_type = wtype, n_authors = n_au,
+                      surname_match = NA,
                       status = "要確認", reason = "著者一覧が途中で切れている",
                       stringsAsFactors = FALSE))
   }
@@ -81,7 +89,9 @@ judge_work <- function(w, who, r) {
     aff <- affiliation_status(a)
     surname <- !is.na(nm) && grepl(r$name, nm, ignore.case = TRUE)
     reasons <- character(0)
-    if (!surname) {
+    if (!is.na(wtype) && wtype %in% EXCLUDE_TYPES) {
+      status <- "対象外"; reasons <- paste0("論文以外の種類（", wtype, "）")
+    } else if (!surname) {
       status <- "別人（除外）"; reasons <- "姓が不一致"
     } else {
       if (!given_name_ok(nm, r)) reasons <- c(reasons, "名が不一致または不明")
@@ -91,6 +101,7 @@ judge_work <- function(w, who, r) {
     }
     data.frame(researcher = who, profile_id = short(a$author$id), work_id = w$id,
                year = w$publication_year, printed_name = nm, affiliation = aff$names,
+               work_type = wtype, n_authors = n_au,
                surname_match = surname, status = status,
                reason = paste(reasons, collapse = "; "), stringsAsFactors = FALSE)
   }))
@@ -137,7 +148,7 @@ meta <- suppressWarnings(oa_fetch(entity = "authors", identifier = all_ids)) |>
 
 # 論文ごとの最終判定（本人 ＞ 要確認 ＞ 別人）。同じ論文が複数プロフィールに出ても1本として数える
 work_status <- detail |>
-  mutate(.rank = match(status, c("本人", "要確認", "別人（除外）"))) |>
+  mutate(.rank = match(status, c("本人", "要確認", "別人（除外）", "対象外"))) |>
   arrange(.rank) |>
   distinct(researcher, work_id, .keep_all = TRUE)
 
@@ -162,6 +173,7 @@ researcher_summary <- work_status |>
   summarise(確認済みの論文 = sum(status == "本人"),
             要確認 = sum(status == "要確認"),
             別人として除外 = sum(status == "別人（除外）"),
+            `論文以外（対象外）` = sum(status == "対象外"),
             .groups = "drop") |>
   left_join(
     detail |>
@@ -171,7 +183,7 @@ researcher_summary <- work_status |>
                 .groups = "drop"),
     by = "researcher") |>
   select(researcher, 候補プロフィール数, 確認済みの論文, 要確認, 別人として除外,
-         `参考：姓一致のみ（従来基準）`)
+         `論文以外（対象外）`, `参考：姓一致のみ（従来基準）`)
 
 # ---- 表3：確認済み論文数の推移（研究者×年） ----
 by_year <- work_status |>
